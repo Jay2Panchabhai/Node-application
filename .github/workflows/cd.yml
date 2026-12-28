@@ -1,0 +1,163 @@
+name: AWS CD Pipeline
+
+on:
+  workflow_run:
+    workflows: ["Docker CI Pipeline"]
+    types: [completed]
+    branches: [JAYbranch]
+
+jobs:
+  deploy_application:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: JAYbranch
+
+      - name: Install AWS CLI and SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq awscli openssh-client
+
+      - name: Write SSH private key
+        env:
+          JP_EC2_PRIVATE_KEY: ${{ secrets.JP_EC2_PRIVATE_KEY }}
+        run: |
+          set -eu
+          if [ -z "${JP_EC2_PRIVATE_KEY:-}" ]; then
+            echo "ERROR: JP_EC2_PRIVATE_KEY secret is missing."
+            exit 1
+          fi
+          printf '%s\n' "$JP_EC2_PRIVATE_KEY" > JP-EC2-Key.pem
+          chmod 600 JP-EC2-Key.pem
+
+      - name: Fetch running EC2 public IP
+        id: ec2_ip
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.JP_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.JP_AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.JP_AWS_REGION }}
+        run: |
+          set -eu
+          INSTANCE_NAME="JP-GitLab-Infra-Server"
+
+          PUBLIC_IP=$(aws ec2 describe-instances \
+            --filters \
+              "Name=tag:Name,Values=$INSTANCE_NAME" \
+              "Name=instance-state-name,Values=running" \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' \
+            --output text)
+
+          if [ -z "$PUBLIC_IP" ] || [ "$PUBLIC_IP" = "None" ]; then
+            echo "ERROR: No running EC2 instance found with Name tag '$INSTANCE_NAME'."
+            exit 1
+          fi
+
+          echo "Deploying to EC2 Public IP: $PUBLIC_IP"
+          echo "public_ip=$PUBLIC_IP" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy application to EC2
+        env:
+          PUBLIC_IP: ${{ steps.ec2_ip.outputs.public_ip }}
+          JP_POSTGRES_USER: ${{ secrets.JP_POSTGRES_USER }}
+          JP_POSTGRES_PASSWORD: ${{ secrets.JP_POSTGRES_PASSWORD }}
+          JP_POSTGRES_DB: ${{ secrets.JP_POSTGRES_DB }}
+          JP_DATABASE_URL: ${{ secrets.JP_DATABASE_URL }}
+        run: |
+          set -eu
+
+          echo "======================================"
+          echo "STARTING APPLICATION DEPLOYMENT"
+          echo "======================================"
+          echo "EC2 Public IP: $PUBLIC_IP"
+
+          # STEP 1: Create application directory
+          ssh -o StrictHostKeyChecking=no \
+            -i JP-EC2-Key.pem \
+            "ubuntu@$PUBLIC_IP" \
+            "mkdir -p /home/ubuntu/app"
+
+          # STEP 2: Copy application files
+          echo "Copying application files..."
+          scp -o StrictHostKeyChecking=no \
+            -i JP-EC2-Key.pem \
+            -r Dockerfile docker-compose.yml package.json package-lock.json src \
+            "ubuntu@$PUBLIC_IP:/home/ubuntu/app/"
+
+          # STEP 3: Create production environment file
+          echo "Creating production environment file..."
+          printf '%s\n' \
+            "POSTGRES_USER=$JP_POSTGRES_USER" \
+            "POSTGRES_PASSWORD=$JP_POSTGRES_PASSWORD" \
+            "POSTGRES_DB=$JP_POSTGRES_DB" \
+            "DATABASE_URL=$JP_DATABASE_URL" \
+            | ssh -o StrictHostKeyChecking=no \
+              -i JP-EC2-Key.pem \
+              "ubuntu@$PUBLIC_IP" \
+              "umask 077; cat > /home/ubuntu/app/.env"
+
+          # STEP 4: Validate environment configuration
+          echo "Validating environment configuration..."
+          ssh -o StrictHostKeyChecking=no \
+            -i JP-EC2-Key.pem \
+            "ubuntu@$PUBLIC_IP" <<'EOF'
+              set -eu
+              cd /home/ubuntu/app
+
+              for key in POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB DATABASE_URL; do
+                grep -q "^${key}=." .env || {
+                  echo "ERROR: Missing or empty variable: $key"
+                  exit 1
+                }
+              done
+
+              echo "Environment configuration validated."
+              echo "PostgreSQL username/database:"
+              grep -E '^(POSTGRES_USER|POSTGRES_DB)=' .env
+          EOF
+
+          # STEP 5: Deploy using Docker Compose
+          echo "Starting Docker Compose deployment..."
+          ssh -o StrictHostKeyChecking=no \
+            -i JP-EC2-Key.pem \
+            "ubuntu@$PUBLIC_IP" \
+            "cd /home/ubuntu/app && docker compose up -d --build"
+
+          # STEP 6: Wait for application health
+          echo "Checking application health..."
+          HEALTHY=false
+
+          for i in $(seq 1 30); do
+            if ssh -o StrictHostKeyChecking=no \
+              -i JP-EC2-Key.pem \
+              "ubuntu@$PUBLIC_IP" \
+              "curl -fsS http://localhost/health"; then
+              HEALTHY=true
+              break
+            fi
+
+            echo "Application not ready yet. Attempt $i/30"
+            sleep 5
+          done
+
+          # STEP 7: Print diagnostics if deployment fails
+          if [ "$HEALTHY" != "true" ]; then
+            echo "ERROR: Application health check failed!"
+            ssh -o StrictHostKeyChecking=no \
+              -i JP-EC2-Key.pem \
+              "ubuntu@$PUBLIC_IP" \
+              "docker logs node-server --tail=50; docker logs postgres-db --tail=50; docker logs redis-cache --tail=30" || true
+            exit 1
+          fi
+
+          # STEP 8: Deployment successful
+          echo ""
+          echo "======================================"
+          echo "APPLICATION DEPLOYED SUCCESSFULLY!"
+          echo "======================================"
+          echo "EC2 Public IP: $PUBLIC_IP"
+          echo "Application URL: http://$PUBLIC_IP"
+          echo "Health URL: http://$PUBLIC_IP/health"
+          echo "======================================"
