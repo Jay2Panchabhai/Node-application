@@ -1,0 +1,53 @@
+name: Docker CI Pipeline
+
+on:
+  push:
+    branches:
+      - JAYbranch
+  workflow_dispatch:
+
+jobs:
+  build_test_trivy_push:
+    runs-on: ubuntu-latest
+    env:
+      DOCKER_JAY_NAME: ${{ secrets.DOCKER_JAY_NAME }}
+      DOCKER_JAY_TOKEN: ${{ secrets.DOCKER_JAY_TOKEN }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build and save Docker image
+        run: |
+          docker build -t dockerday:test .
+          docker save dockerday:test -o docker-image.tar
+
+      - name: Test Docker image
+        run: |
+          docker load -i docker-image.tar
+          docker image inspect dockerday:test >/dev/null
+          echo "Docker image test passed!"
+
+      - name: Run Trivy scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          input: docker-image.tar
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+          format: json
+          output: trivy-report.json
+
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-report.json
+          retention-days: 7
+
+      - name: Push image to Docker Hub
+        run: |
+          docker load -i docker-image.tar
+          printf '%s' "$DOCKER_JAY_TOKEN" | docker login -u "$DOCKER_JAY_NAME" --password-stdin
+          docker tag dockerday:test "$DOCKER_JAY_NAME/dockerday:latest"
+          docker push "$DOCKER_JAY_NAME/dockerday:latest"
+          docker logout
