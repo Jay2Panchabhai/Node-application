@@ -1,0 +1,11 @@
+node_modules
+.git
+.env
+npm-debug.log
+
+node_modules
+.git
+.gitlab
+.env
+.env.*
+!.env.example

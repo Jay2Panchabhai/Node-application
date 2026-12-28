@@ -1,0 +1,624 @@
+
+# stages:
+#   - build
+#   - test
+#   - trivy
+#   - push
+
+# build_image:
+#   stage: build
+#   image: docker:cli
+#   services:
+#     - docker:dind
+#   variables:
+#     DOCKER_HOST: tcp://docker:2375
+#     DOCKER_TLS_CERTDIR: ""
+#   script:
+#     - docker build -t dockerday:test .
+#     - docker save dockerday:test -o docker-image.tar
+#   artifacts:
+#     paths:
+#       - docker-image.tar
+#     expire_in: 1 week
+
+# test_image:
+#   stage: test
+#   image: docker:cli
+#   services:
+#     - docker:dind
+#   variables:
+#     DOCKER_HOST: tcp://docker:2375
+#     DOCKER_TLS_CERTDIR: ""
+#   dependencies:
+#     - build_image
+#   script:
+#     - docker load -i docker-image.tar
+#     - docker image inspect dockerday:test
+#     - echo "Docker image test passed!"
+
+# trivy_scan:
+#   stage: trivy
+#   image:
+#     name: aquasec/trivy:latest
+#     entrypoint: [""]
+#   dependencies:
+#     - build_image
+#   variables:
+#     TRIVY_NO_PROGRESS: "true"
+#   script:
+#     - trivy --version
+#     - trivy image --input docker-image.tar --severity HIGH,CRITICAL --exit-code 0
+#     - trivy image --input docker-image.tar --format json --output trivy-report.json
+#   artifacts:
+#     when: always
+#     paths:
+#       - trivy-report.json
+#     expire_in: 1 week
+
+# push_image:
+#   stage: push
+#   image: docker:cli
+#   services:
+#     - docker:dind
+#   variables:
+#     DOCKER_HOST: tcp://docker:2375
+#     DOCKER_TLS_CERTDIR: ""
+#   dependencies:
+#     - build_image
+#   script:
+#     - docker load -i docker-image.tar
+#     - 'echo "Docker username: $DOCKER_JAY_NAME"'
+#     - printf '%s' "$DOCKER_JAY_TOKEN" | docker login -u "$DOCKER_JAY_NAME" --password-stdin
+#     - docker tag dockerday:test "$DOCKER_JAY_NAME/dockerday:latest"
+#     - docker push "$DOCKER_JAY_NAME/dockerday:latest"
+#     - docker logout
+
+
+
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "JAYbranch"'
+    - when: never
+
+stages:
+  - infrastructure
+  - network
+  - configuration
+  - deployment
+
+# JOB 1: CREATE / REUSE EC2 KEY PAIR
+
+create_ec2_key_pair:
+  stage: infrastructure
+
+  image: python:3.12-slim
+
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq curl jq openssh-client
+    - pip install --quiet awscli
+
+  script:
+    - |
+      set -eu
+
+      export AWS_ACCESS_KEY_ID="$JP_AWS_ACCESS_KEY_ID"
+      export AWS_SECRET_ACCESS_KEY="$JP_AWS_SECRET_ACCESS_KEY"
+      export AWS_DEFAULT_REGION="$JP_AWS_REGION"
+
+      KEY_NAME="JP-GitLab-EC2-Key"
+
+      echo "Checking AWS authentication..."
+      aws sts get-caller-identity
+
+      if [ -n "${JP_EC2_PRIVATE_KEY:-}" ]; then
+
+        echo "Existing private key found. Reusing it."
+
+        cp "$JP_EC2_PRIVATE_KEY" JP-EC2-Key.pem
+        chmod 600 JP-EC2-Key.pem
+
+        if ! aws ec2 describe-key-pairs \
+          --key-names "$KEY_NAME" >/dev/null 2>&1; then
+
+          echo "Importing existing public key into AWS..."
+
+          ssh-keygen -y -f JP-EC2-Key.pem > JP-EC2-Key.pub
+
+          aws ec2 import-key-pair \
+            --key-name "$KEY_NAME" \
+            --public-key-material fileb://JP-EC2-Key.pub
+
+        fi
+
+      else
+
+        echo "Generating new EC2 key pair..."
+
+        if aws ec2 describe-key-pairs \
+          --key-names "$KEY_NAME" >/dev/null 2>&1; then
+
+          echo "ERROR: AWS key exists but private key is missing."
+          exit 1
+        fi
+
+        aws ec2 create-key-pair \
+          --key-name "$KEY_NAME" \
+          --query 'KeyMaterial' \
+          --output text > JP-EC2-Key.pem
+
+        chmod 600 JP-EC2-Key.pem
+
+        echo "Saving private key in GitLab..."
+
+        jq -n \
+          --arg key "JP_EC2_PRIVATE_KEY" \
+          --rawfile value JP-EC2-Key.pem \
+          '{
+            key: $key,
+            value: $value,
+            variable_type: "file",
+            protected: false,
+            masked: false,
+            environment_scope: "*"
+          }' > variable.json
+
+        HTTP_CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
+          --request POST \
+          --header "PRIVATE-TOKEN: $JP_GITLAB_API_TOKEN" \
+          --header "Content-Type: application/json" \
+          --data-binary @variable.json \
+          "$CI_API_V4_URL/projects/$CI_PROJECT_ID/variables")
+
+        if [ "$HTTP_CODE" != "201" ]; then
+
+          echo "ERROR: Failed to save private key. HTTP $HTTP_CODE"
+
+          aws ec2 delete-key-pair --key-name "$KEY_NAME"
+          exit 1
+
+        fi
+
+        echo "Private key saved successfully."
+
+      fi
+
+      echo "EC2 key pair ready."
+
+  artifacts:
+    paths:
+      - JP-EC2-Key.pem
+    expire_in: 1 hour
+    access: maintainer
+
+# JOB 2: CREATE / REUSE SECURITY GROUP
+
+create_security_group:
+  stage: network
+
+  image:
+    name: amazon/aws-cli:latest
+    entrypoint: [""]
+
+  script:
+    - |
+      set -eu
+
+      export AWS_ACCESS_KEY_ID="$JP_AWS_ACCESS_KEY_ID"
+      export AWS_SECRET_ACCESS_KEY="$JP_AWS_SECRET_ACCESS_KEY"
+      export AWS_DEFAULT_REGION="$JP_AWS_REGION"
+
+      SG_NAME="JP-GitLab-EC2-SG"
+
+      echo "Finding default VPC..."
+
+      VPC_ID=$(aws ec2 describe-vpcs \
+        --filters "Name=isDefault,Values=true" \
+        --query 'Vpcs[0].VpcId' \
+        --output text)
+
+      if [ "$VPC_ID" = "None" ]; then
+        echo "ERROR: Default VPC not found."
+        exit 1
+      fi
+
+      echo "VPC ID: $VPC_ID"
+
+      echo "Checking existing Security Group..."
+
+      SG_ID=$(aws ec2 describe-security-groups \
+        --filters \
+          "Name=group-name,Values=$SG_NAME" \
+          "Name=vpc-id,Values=$VPC_ID" \
+        --query 'SecurityGroups[0].GroupId' \
+        --output text)
+
+      if [ "$SG_ID" = "None" ]; then
+
+        echo "Creating Security Group..."
+
+        SG_ID=$(aws ec2 create-security-group \
+          --group-name "$SG_NAME" \
+          --description "JP GitLab EC2 Infrastructure Security Group" \
+          --vpc-id "$VPC_ID" \
+          --query 'GroupId' \
+          --output text)
+
+      else
+
+        echo "Existing Security Group found: $SG_ID"
+
+      fi
+
+      add_rule() {
+
+        PORT="$1"
+
+        if ! aws ec2 authorize-security-group-ingress \
+          --group-id "$SG_ID" \
+          --protocol tcp \
+          --port "$PORT" \
+          --cidr 0.0.0.0/0 2>error.log; then
+
+          if grep -q "InvalidPermission.Duplicate" error.log; then
+            echo "Port $PORT rule already exists."
+          else
+            cat error.log
+            exit 1
+          fi
+
+        else
+          echo "Port $PORT rule added."
+        fi
+      }
+
+      echo "Configuring inbound rules..."
+
+      add_rule 22
+      add_rule 80
+      add_rule 443
+
+      echo "Security Group created/reused successfully."
+
+      echo "Security Group ID: $SG_ID"
+      echo "VPC ID: $VPC_ID"
+
+      echo "SG_ID=$SG_ID" > infrastructure.env
+      echo "VPC_ID=$VPC_ID" >> infrastructure.env
+
+  artifacts:
+    reports:
+      dotenv: infrastructure.env
+    expire_in: 24 hour
+
+#creating ec2
+
+
+create_ec2_instance:
+  stage: network
+
+  image:
+    name: amazon/aws-cli:latest
+    entrypoint: [""]
+
+  needs:
+    - job: create_security_group
+      artifacts: true
+
+  script:
+    - |
+      set -eu
+
+      export AWS_ACCESS_KEY_ID="$JP_AWS_ACCESS_KEY_ID"
+      export AWS_SECRET_ACCESS_KEY="$JP_AWS_SECRET_ACCESS_KEY"
+      export AWS_DEFAULT_REGION="$JP_AWS_REGION"
+
+      INSTANCE_NAME="JP-GitLab-Infra-Server"
+      KEY_NAME="JP-GitLab-EC2-Key"
+
+      echo "Checking existing EC2 instance..."
+
+      INSTANCE_ID=$(aws ec2 describe-instances \
+        --filters \
+          "Name=tag:Name,Values=$INSTANCE_NAME" \
+          "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+        --query 'Reservations[].Instances[].InstanceId | [0]' \
+        --output text)
+
+      if [ "$INSTANCE_ID" = "None" ]; then
+
+        echo "EC2 not found. Creating new instance..."
+
+        AMI_ID=$(aws ec2 describe-images \
+          --owners 099720109477 \
+          --filters \
+            "Name=name,Values=ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*" \
+            "Name=state,Values=available" \
+          --query 'sort_by(Images,&CreationDate)[-1].ImageId' \
+          --output text)
+
+        SUBNET_ID=$(aws ec2 describe-subnets \
+          --filters \
+            "Name=vpc-id,Values=$VPC_ID" \
+            "Name=default-for-az,Values=true" \
+          --query 'Subnets[0].SubnetId' \
+          --output text)
+
+        if [ "$SUBNET_ID" = "None" ]; then
+          echo "ERROR: Default subnet not found."
+          exit 1
+        fi
+
+        INSTANCE_ID=$(aws ec2 run-instances \
+          --image-id "$AMI_ID" \
+          --instance-type t3.micro \
+          --key-name "$KEY_NAME" \
+          --network-interfaces "DeviceIndex=0,SubnetId=$SUBNET_ID,Groups=$SG_ID,AssociatePublicIpAddress=true" \
+          --tag-specifications \
+            "ResourceType=instance,Tags=[{Key=Name,Value=$INSTANCE_NAME},{Key=Project,Value=JP-GitLab-Infra}]" \
+          --query 'Instances[0].InstanceId' \
+          --output text)
+
+        echo "Created EC2: $INSTANCE_ID"
+
+      else
+
+        echo "Existing EC2 found: $INSTANCE_ID"
+
+        STATE=$(aws ec2 describe-instances \
+          --instance-ids "$INSTANCE_ID" \
+          --query 'Reservations[0].Instances[0].State.Name' \
+          --output text)
+
+        if [ "$STATE" = "stopping" ]; then
+          aws ec2 wait instance-stopped \
+            --instance-ids "$INSTANCE_ID"
+          STATE="stopped"
+        fi
+
+        if [ "$STATE" = "stopped" ]; then
+          echo "Starting stopped EC2..."
+          aws ec2 start-instances \
+            --instance-ids "$INSTANCE_ID"
+        fi
+
+      fi
+
+      echo "Waiting for EC2 to become running..."
+
+      aws ec2 wait instance-running \
+        --instance-ids "$INSTANCE_ID"
+
+      PUBLIC_IP=$(aws ec2 describe-instances \
+        --instance-ids "$INSTANCE_ID" \
+        --query 'Reservations[0].Instances[0].PublicIpAddress' \
+        --output text)
+
+      echo "EC2 Instance ID: $INSTANCE_ID"
+      echo "EC2 Public IP: $PUBLIC_IP"
+
+      echo "INSTANCE_ID=$INSTANCE_ID" > ec2.env
+      echo "PUBLIC_IP=$PUBLIC_IP" >> ec2.env
+
+  artifacts:
+    reports:
+      dotenv: ec2.env
+    expire_in: 1 hour
+
+#ec-2 configure
+
+
+configure_ec2:
+  stage: configuration
+  image: alpine:latest
+
+  needs:
+    - job: create_ec2_key_pair
+      artifacts: true
+    - job: create_ec2_instance
+      artifacts: true
+
+  before_script:
+    - apk add --no-cache openssh-client
+
+  script:
+    - |
+      set -eu
+
+      chmod 600 JP-EC2-Key.pem
+
+      echo "Waiting for EC2 SSH..."
+      CONNECTED=false
+
+      for i in $(seq 1 30); do
+        if ssh -o StrictHostKeyChecking=no \
+          -o ConnectTimeout=5 \
+          -i JP-EC2-Key.pem \
+          "ubuntu@$PUBLIC_IP" "echo SSH connected"; then
+          CONNECTED=true
+          break
+        fi
+        sleep 10
+      done
+
+      if [ "$CONNECTED" != "true" ]; then
+        echo "ERROR: Unable to connect to EC2."
+        exit 1
+      fi
+
+      ssh -o StrictHostKeyChecking=no \
+        -i JP-EC2-Key.pem \
+        "ubuntu@$PUBLIC_IP" <<'EOF'
+          set -e
+
+          sudo apt-get update
+          sudo apt-get install -y \
+            ca-certificates \
+            curl \
+            git \
+            unzip
+
+          if ! command -v docker >/dev/null 2>&1; then
+            curl -fsSL https://get.docker.com | sudo sh
+          fi
+
+          sudo systemctl enable --now docker
+          sudo usermod -aG docker ubuntu
+
+          if ! docker compose version >/dev/null 2>&1; then
+            sudo apt-get install -y docker-compose-plugin
+          fi
+
+          if ! command -v node >/dev/null 2>&1; then
+            curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+            sudo apt-get install -y nodejs
+          fi
+
+          docker --version
+          docker compose version
+          git --version
+          node --version
+          npm --version
+
+          echo "EC2 configuration completed!"
+      EOF
+
+# JOB 5: DEPLOY APPLICATION TO EC2
+
+
+
+# JOB 5: DEPLOY APPLICATION TO EC2
+
+deploy_application:
+  stage: deployment
+  image: alpine:latest
+
+  needs:
+    - job: create_ec2_key_pair
+      artifacts: true
+    - job: create_ec2_instance
+      artifacts: true
+    - job: configure_ec2
+      artifacts: false
+
+  before_script:
+    - apk add --no-cache openssh-client
+
+  script:
+    - |
+      set -eu
+
+      chmod 600 JP-EC2-Key.pem
+
+      echo "======================================"
+      echo "STARTING APPLICATION DEPLOYMENT"
+      echo "======================================"
+
+      echo "EC2 Public IP: $PUBLIC_IP"
+
+      # STEP 1: Create application directory
+      ssh -o StrictHostKeyChecking=no \
+        -i JP-EC2-Key.pem \
+        "ubuntu@$PUBLIC_IP" \
+        "mkdir -p /home/ubuntu/app"
+
+      # STEP 2: Copy application files
+      echo "Copying application files..."
+
+      scp -o StrictHostKeyChecking=no \
+        -i JP-EC2-Key.pem \
+        -r Dockerfile docker-compose.yml package.json package-lock.json src \
+        "ubuntu@$PUBLIC_IP:/home/ubuntu/app/"
+
+      # STEP 3: Create production environment file
+      echo "Creating production environment file..."
+
+      printf '%s\n' \
+        "POSTGRES_USER=$JP_POSTGRES_USER" \
+        "POSTGRES_PASSWORD=$JP_POSTGRES_PASSWORD" \
+        "POSTGRES_DB=$JP_POSTGRES_DB" \
+        "DATABASE_URL=$JP_DATABASE_URL" \
+        | ssh -o StrictHostKeyChecking=no \
+          -i JP-EC2-Key.pem \
+          "ubuntu@$PUBLIC_IP" \
+          "umask 077; cat > /home/ubuntu/app/.env"
+
+      # STEP 4: Validate environment configuration
+      echo "Validating environment configuration..."
+
+      ssh -o StrictHostKeyChecking=no \
+        -i JP-EC2-Key.pem \
+        "ubuntu@$PUBLIC_IP" <<'EOF'
+          set -eu
+          cd /home/ubuntu/app
+
+          for key in POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB DATABASE_URL; do
+            grep -q "^${key}=." .env || {
+              echo "ERROR: Missing or empty variable: $key"
+              exit 1
+            }
+          done
+
+          echo "Environment configuration validated."
+          echo "PostgreSQL username/database:"
+          grep -E '^(POSTGRES_USER|POSTGRES_DB)=' .env
+      EOF
+
+      # STEP 5: Deploy using Docker Compose
+      echo "Starting Docker Compose deployment..."
+
+      ssh -o StrictHostKeyChecking=no \
+        -i JP-EC2-Key.pem \
+        "ubuntu@$PUBLIC_IP" \
+        "cd /home/ubuntu/app && docker compose up -d --build"
+
+      # STEP 6: Wait for application health
+      echo "Checking application health..."
+
+      HEALTHY=false
+
+      for i in $(seq 1 30); do
+
+        if ssh -o StrictHostKeyChecking=no \
+          -i JP-EC2-Key.pem \
+          "ubuntu@$PUBLIC_IP" \
+          "curl -fsS http://localhost/health"; then
+
+          HEALTHY=true
+          break
+        fi
+
+        echo "Application not ready yet. Attempt $i/30"
+        sleep 5
+      done
+
+      # STEP 7: Print diagnostics if deployment fails
+      if [ "$HEALTHY" != "true" ]; then
+
+        echo "ERROR: Application health check failed!"
+
+        ssh -o StrictHostKeyChecking=no \
+          -i JP-EC2-Key.pem \
+          "ubuntu@$PUBLIC_IP" \
+          "docker logs node-server --tail=50; docker logs postgres-db --tail=50; docker logs redis-cache --tail=30" || true
+
+        exit 1
+      fi
+
+      # STEP 8: Deployment successful
+      echo ""
+      echo "======================================"
+      echo "APPLICATION DEPLOYED SUCCESSFULLY!"
+      echo "======================================"
+
+      echo "EC2 Public IP: $PUBLIC_IP"
+      echo "Application URL: http://$PUBLIC_IP"
+      echo "Health URL: http://$PUBLIC_IP/health"
+
+      echo "Node.js: RUNNING"
+      echo "PostgreSQL: HEALTHY"
+      echo "Redis: HEALTHY"
+
+      echo "======================================"
+
+      exit 0
